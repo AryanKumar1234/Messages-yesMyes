@@ -1,0 +1,116 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,6 +1,7 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+     <uses-feature android:name="android.hardware.telephony" android:required="false"/>
+     <uses-permission android:name="android.permission.READ_SMS"/>
++    <uses-permission android:name="android.permission.WRITE_SMS"/>
+     <uses-permission android:name="android.permission.RECEIVE_SMS"/>
+     <uses-permission android:name="android.permission.SEND_SMS"/>
+     <uses-permission android:name="android.permission.RECEIVE_MMS"/>
+--- a/app/src/main/java/dev/pocket/messages/Sync.java
++++ b/app/src/main/java/dev/pocket/messages/Sync.java
+@@ -2,11 +2,13 @@
+ 
+ import android.app.AlarmManager;
+ import android.app.PendingIntent;
++import android.content.ContentResolver;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.SharedPreferences;
+ import android.os.Build;
+ import android.os.SystemClock;
++import android.provider.Telephony;
+ import java.util.ArrayList;
+ import java.util.Iterator;
+ import java.util.List;
+@@ -119,8 +121,8 @@
+     prefs(c).edit().putString(key, value.toString()).apply();
+   }
+ 
+-  /** Remembers a code so a later /delete can find the copy in Telegram and ntfy. */
+-  private static void remember(Context c, String code, String preview) {
++  /** Remembers a code and its SMS, so a later delete can remove the message everywhere. */
++  private static void remember(Context c, String code, String from, String body) {
+     JSONObject list = read(c, "ledger");
+     long now = System.currentTimeMillis();
+     try {
+@@ -132,7 +134,9 @@
+       }
+       JSONObject entry = new JSONObject();
+       entry.put("at", now);
+-      entry.put("preview", preview);
++      entry.put("preview", from + ": " + (body == null ? "" : body));
++      entry.put("from", from == null ? "" : from);
++      entry.put("body", body == null ? "" : body);
+       entry.put("chat", chat(c));
+       entry.put("tg", 0);
+       list.put(code, entry);
+@@ -192,7 +196,7 @@
+             + (body == null ? "" : body);
+     final String code = code();
+     final String withCode = message + "\n\n🔑 " + code + " · /delete " + code;
+-    remember(c, code, sender + ": " + (body == null ? "" : body));
++    remember(c, code, sender, body);
+     queue.execute(
+         () -> {
+           try {
+@@ -246,7 +250,7 @@
+       for (Ntfy.Note note : notes) {
+         if (note.time > newest) newest = note.time;
+         if (note.deleted) {
+-          // The Delete button in ntfy removed this note; drop the copy in Telegram too.
++          // The Delete button in ntfy removed this note; delete the SMS and the Telegram copy.
+           if (note.sequence != null && !note.sequence.isEmpty()) deleting(c, note.sequence);
+           continue;
+         }
+@@ -339,12 +343,49 @@
+           if (viaTelegram && messageId > 0 && !chat.isEmpty())
+             Telegram.remove(token, chat, messageId);
+           if (viaNtfy) Ntfy.remove(topic, code);
++          deleteSms(c, entry);
+           forget(c, code);
+         };
+     if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) queue.execute(job);
+     else job.run();
+   }
+ 
++  /**
++   * Removes the SMS from the phone. A delete from ntfy or Telegram carries only the code, so the
++   * address, text and time saved with the code find the message again.
++   */
++  private static void deleteSms(Context c, JSONObject entry) {
++    final String address = entry.optString("from", "");
++    final String body = entry.optString("body", "");
++    final long at = entry.optLong("at", 0);
++    if (body.isEmpty()) return;
++    try {
++      ContentResolver resolver = c.getContentResolver();
++      String where = Telephony.Sms.ADDRESS + " = ? AND " + Telephony.Sms.BODY + " = ?";
++      int count = 0;
++      if (at > 0) {
++        try {
++          count =
++              resolver.delete(
++                  Telephony.Sms.CONTENT_URI,
++                  where + " AND " + Telephony.Sms.DATE + " BETWEEN ? AND ?",
++                  new String[] {
++                    address, body, Long.toString(at - 120000), Long.toString(at + 120000)
++                  });
++        } catch (RuntimeException ignored) {
++        }
++      }
++      if (count == 0) {
++        // Some phones save a different date, so try the address and text alone.
++        try {
++          resolver.delete(Telephony.Sms.CONTENT_URI, where, new String[] {address, body});
++        } catch (RuntimeException ignored) {
++        }
++      }
++    } catch (RuntimeException ignored) {
++    }
++  }
++
+   // ------------------------------------------------------------- devices
+ 
+   /** Notes which phones have sent something lately, for /view. */
