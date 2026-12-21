@@ -1,0 +1,99 @@
+--- a/.gitignore
++++ b/.gitignore
+@@ -5,3 +5,9 @@
+ *.iml
+ *.jks
+ *.keystore
++
++keystore.properties
++*.jks
++local.properties
++.gradle/
++build/
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,17 @@
+ 
+ **This build handles plain SMS only.** Changing defaults can interrupt RCS and MMS delivery, including group and picture messages. Incoming MMS triggers an unsupported-message alert when notifications are enabled. It is not downloaded. Keep your current messaging app as default if you rely on these services. To switch back, open Settings → Apps → Default apps → SMS app.
+ 
+-The phone inbox queries Android’s SMS provider and displays numbers. Opening a thread marks its incoming SMS as read. Sending requires confirmation and uses the system default SMS SIM. Standard carrier charges apply. Quick replies initiated by the system use its protected reply service. There is no internet or contacts permission. The app does not upload or back up messages.
++## Web sync
++
++Web sync forwards each text to **ntfy.sh** or **Telegram** and lets you answer from the other side. It is off by default. Open the list screen, tap the ⋮ menu and pick **Web sync**.
++
++- Every forwarded message ends with a short code such as `🔑 K7QF2Z · /delete K7QF2Z`.
++- Send `/delete <code>` in ntfy or Telegram to remove that message. ntfy alerts also carry a **Delete** button, and Telegram messages carry a **Delete** button.
++- `/stop` pauses forwarding and `/start` starts it again. Both accept a device name, or `all`.
++- `/view` replies with the phones seen in the last 30 minutes.
++- Settings live on the phone only. A small always-on foreground service keeps the phone listening, and restarts at boot and through a 15-minute alarm.
++
++The phone inbox queries Android’s SMS provider and displays numbers. Opening a thread marks its incoming SMS as read. Sending requires confirmation and uses the system default SMS SIM. Standard carrier charges apply. Quick replies initiated by the system use its protected reply service. There is no contacts permission. The app does not upload or back up messages unless Web sync is turned on.
+ 
+ The SMS screens follow Google Messages: a search pill and “Start chat” button on the list, a New chat screen with a To: field and recent conversations, centered time headers, light-blue sent bubbles, a call button, and a compose bar whose round button is a microphone (voice typing) until text is entered, then Send. The “+” and picture buttons explain that MMS is unsupported in this version. Colors follow the system light or dark theme.
+ 
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -2,6 +2,10 @@
+     id 'com.android.application'
+ }
+ 
++def keyFile = rootProject.file("keystore.properties")
++def key = new Properties()
++if (keyFile.exists()) keyFile.withInputStream { key.load(it) }
++
+ android {
+     namespace "dev.pocket.messages"
+     compileSdk 35
+@@ -10,8 +14,24 @@
+         applicationId "dev.pocket.messages"
+         minSdk 26
+         targetSdk 35
+-        versionCode 4
+-        versionName "1.3"
++        versionCode 5
++        versionName "1.3.1"
++    }
++    signingConfigs {
++        release {
++            if (key.getProperty("storeFile") != null) {
++                storeFile rootProject.file(key.getProperty("storeFile"))
++                storePassword key.getProperty("storePassword")
++                keyAlias key.getProperty("keyAlias")
++                keyPassword key.getProperty("keyPassword")
++            }
++        }
++    }
++    buildTypes {
++        release {
++            if (key.getProperty("storeFile") != null) signingConfig signingConfigs.release
++            minifyEnabled false
++        }
+     }
+     compileOptions {
+         sourceCompatibility JavaVersion.VERSION_1_8
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -6,6 +6,11 @@
+     <uses-permission android:name="android.permission.RECEIVE_MMS"/>
+     <uses-permission android:name="android.permission.RECEIVE_WAP_PUSH"/>
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
++    <uses-permission android:name="android.permission.INTERNET"/>
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
++    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+     <application
+         android:theme="@style/AppTheme"
+         android:label="@string/app_name"
+@@ -24,6 +29,11 @@
+             </intent-filter>
+         </receiver>
+         <receiver android:name=".Radio$Sent" android:exported="false"/>
++        <receiver android:name=".BootReceiver" android:exported="true">
++            <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
++        </receiver>
++        <receiver android:name=".Tick" android:exported="false"/>
++        <service android:name=".SyncService" android:exported="false" android:foregroundServiceType="dataSync"/>
+         <receiver android:name=".Radio$Act" android:exported="false"/>
+         <service android:name=".Radio$Reply" android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE" android:exported="true">
+             <intent-filter>
