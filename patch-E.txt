@@ -1,0 +1,179 @@
+--- a/app/src/main/java/dev/pocket/messages/Telegram.java
++++ b/app/src/main/java/dev/pocket/messages/Telegram.java
+@@ -0,0 +1,176 @@
++package dev.pocket.messages;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.net.URLEncoder;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++/** Minimal Telegram Bot API client. Blocking calls, used off the main thread only. */
++final class Telegram {
++  interface Done {
++    void finish(boolean ok, String message);
++  }
++
++  static final class Update {
++    final long id, messageId;
++    final String text, callbackId, callbackData;
++
++    Update(long id, long messageId, String text, String callbackId, String callbackData) {
++      this.id = id;
++      this.messageId = messageId;
++      this.text = text;
++      this.callbackId = callbackId;
++      this.callbackData = callbackData;
++    }
++  }
++
++  private static String api(String token, String method) {
++    return "https://api.telegram.org/bot" + token + "/" + method;
++  }
++
++  private static String post(String token, String method, String body) {
++    HttpURLConnection conn = null;
++    try {
++      conn = (HttpURLConnection) new URL(api(token, method)).openConnection();
++      conn.setRequestMethod("POST");
++      conn.setDoOutput(true);
++      conn.setConnectTimeout(15000);
++      conn.setReadTimeout(15000);
++      conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8");
++      try (OutputStream out = conn.getOutputStream()) {
++        out.write(body.getBytes(StandardCharsets.UTF_8));
++      }
++      if (conn.getResponseCode() < 200 || conn.getResponseCode() > 299) return null;
++      StringBuilder text = new StringBuilder();
++      try (BufferedReader reader =
++          new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
++        String line;
++        while ((line = reader.readLine()) != null) text.append(line);
++      }
++      return text.toString();
++    } catch (Exception e) {
++      return null;
++    } finally {
++      if (conn != null) conn.disconnect();
++    }
++  }
++
++  private static String encode(String value) {
++    try {
++      return URLEncoder.encode(value, "UTF-8");
++    } catch (Exception e) {
++      return value;
++    }
++  }
++
++  /** Bot API needs form fields, but JSON keyboard markup is simpler to pass unescaped. */
++  private static String form(String chatId, String text, String markup) {
++    return "chat_id=" + encode(chatId) + "&text=" + encode(text) + "&reply_markup=" + encode(markup);
++  }
++
++  /** Sends a message with a Delete button. Returns the Telegram message ID, or null on failure. */
++  static Long message(String token, String chatId, String text, String code) {
++    String markup =
++        code == null || code.isEmpty()
++            ? "{}"
++            : "{\"inline_keyboard\":[[{\"text\":\"🗑 Delete\",\"callback_data\":\"del:" + code + "\"}]]}";
++    String out = post(token, "sendMessage", form(chatId, text, markup));
++    if (out == null) return null;
++    try {
++      JSONObject root = new JSONObject(out);
++      JSONObject result = root.optJSONObject("result");
++      if (result == null) return null;
++      long id = result.optLong("message_id", -1);
++      return id > 0 ? id : null;
++    } catch (Exception e) {
++      return null;
++    }
++  }
++
++  static boolean send(String token, String chatId, String text, Done done) {
++    Long id = message(token, chatId, text, null);
++    boolean ok = id != null;
++    if (done != null) done.finish(ok, ok ? "Sent" : "HTTP error");
++    return ok;
++  }
++
++  /** Removes one of the bot's own messages. */
++  static boolean remove(String token, String chatId, long messageId) {
++    if (messageId <= 0) return false;
++    String out = post(token, "deleteMessage", "chat_id=" + encode(chatId) + "&message_id=" + messageId);
++    if (out == null) return false;
++    try {
++      return new JSONObject(out).optBoolean("ok", false);
++    } catch (Exception e) {
++      return false;
++    }
++  }
++
++  /** Answers a button tap so Telegram stops showing the spinner. */
++  static void answer(String token, String callbackId, String text) {
++    if (callbackId == null || callbackId.isEmpty()) return;
++    post(token, "answerCallbackQuery", "callback_query_id=" + encode(callbackId) + "&text=" + encode(text));
++  }
++
++  static List<Update> updates(String token, long offset) {
++    List<Update> list = new ArrayList<>();
++    String tail = "?timeout=0" + (offset > 0 ? "&offset=" + offset : "");
++    String out = get(api(token, "getUpdates") + tail);
++    if (out == null) return list;
++    try {
++      JSONArray items = new JSONObject(out).optJSONArray("result");
++      if (items == null) return list;
++      for (int i = 0; i < items.length(); i++) {
++        JSONObject item = items.optJSONObject(i);
++        if (item == null) continue;
++        long id = item.optLong("update_id");
++        JSONObject callback = item.optJSONObject("callback_query");
++        if (callback != null) {
++          JSONObject message = callback.optJSONObject("message");
++          list.add(
++              new Update(
++                  id,
++                  message == null ? -1 : message.optLong("message_id", -1),
++                  "",
++                  callback.optString("id"),
++                  callback.optString("data")));
++          continue;
++        }
++        JSONObject message = item.optJSONObject("message");
++        if (message == null) continue;
++        String body = message.optString("text", "").trim();
++        if (!body.isEmpty()) list.add(new Update(id, message.optLong("message_id", -1), body, "", ""));
++      }
++    } catch (Exception ignored) {
++    }
++    return list;
++  }
++
++  private static String get(String url) {
++    HttpURLConnection conn = null;
++    try {
++      conn = (HttpURLConnection) new URL(url).openConnection();
++      conn.setConnectTimeout(10000);
++      conn.setReadTimeout(10000);
++      if (conn.getResponseCode() < 200 || conn.getResponseCode() > 299) return null;
++      StringBuilder text = new StringBuilder();
++      try (BufferedReader reader =
++          new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
++        String line;
++        while ((line = reader.readLine()) != null) text.append(line);
++      }
++      return text.toString();
++    } catch (Exception e) {
++      return null;
++    } finally {
++      if (conn != null) conn.disconnect();
++    }
++  }
++}
