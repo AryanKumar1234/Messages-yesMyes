@@ -1,0 +1,106 @@
+diff --git a/PocketSMS/.gitignore b/PocketSMS/.gitignore
+--- a/PocketSMS/.gitignore	2026-12-21 03:29:37.000000000 +0000
++++ b/PocketSMS/.gitignore	2026-12-21 05:16:12.857955715 +0000
+@@ -5,3 +5,4 @@
+ *.iml
+ *.jks
+ *.keystore
++keystore.properties
+diff --git a/PocketSMS/README.md b/PocketSMS/README.md
+--- a/PocketSMS/README.md	2026-12-21 03:32:55.000000000 +0000
++++ b/PocketSMS/README.md	2026-12-21 05:16:12.865087091 +0000
+@@ -1,22 +1,43 @@
+-# Pocket Messages 1.1 · Android SMS beta
++# Pocket Messages 1.2 · Android SMS beta with Web sync
+ 
+ The first screen explains the default SMS role. Select **Set as default SMS app** and confirm the Android chooser. Android can grant the needed SMS permissions with the role. If any are missing, use **Allow SMS access**. Notifications are requested separately on Android 13 and newer. Users may decline and choose **Use local chats only**.
+ 
+ **This build handles plain SMS only.** Changing defaults can interrupt RCS and MMS delivery, including group and picture messages. Incoming MMS triggers an unsupported-message alert when notifications are enabled. It is not downloaded. Keep your current messaging app as default if you rely on these services. To switch back, open Settings → Apps → Default apps → SMS app.
+ 
+-The phone inbox queries Android’s SMS provider and displays numbers. Opening a thread marks its incoming SMS as read. Sending requires confirmation and uses the system default SMS SIM. Standard carrier charges apply. Quick replies initiated by the system use its protected reply service. There is no internet or contacts permission. The app does not upload or back up messages.
++The phone inbox queries Android’s SMS provider and displays numbers. Opening a thread marks its incoming SMS as read. Sending requires confirmation and uses the system default SMS SIM. Standard carrier charges apply. Quick replies initiated by the system use its protected reply service. There is no contacts permission. Messages leave the phone only when Web sync is turned on. There is no backup.
+ 
+ Local chats are separate and may contain drafts and attachments from v1.0. The migration removes the original examples by comparing content and timestamps. The phone SMS database is never cleared during migration. Local attachments, groups, reactions, and editing apply only to local chats.
+ 
+-SmsActivity.java contains setup and the SMS inbox. Radio.java contains the protected delivery receivers, SMS send handling, notification and quick reply service. The tests simulate permission and role state. Physical SIM delivery and manufacturer-specific role dialogs require device validation.
++SmsActivity.java contains setup, the SMS inbox and the Web sync settings. Radio.java contains the protected delivery receivers, SMS send handling, notification and quick reply service. Sync.java holds the sync settings and forwards messages. Ntfy.java and Telegram.java are the small web clients. BootReceiver.java announces the phone after a restart. The tests simulate permission and role state. Physical SIM delivery and manufacturer-specific role dialogs require device validation.
++
++## Web sync
++
++Open the menu (⋮) on the SMS inbox and select **Web sync**. Turn on one or both channels:
++
++- **ntfy.sh** — pick a long private topic name. Subscribe to the same name in the ntfy app or on ntfy.sh. No account or token is needed.
++- **Telegram** — create a bot with @BotFather, then paste the bot token and the chat ID from @userinfobot.
++
++Each SMS then arrives as `📩 <device> · From: <number>` plus the full text. Sent messages arrive too, unless you turn off **Also send my replies**. Device name, forwarding state and the read positions stay on this phone.
++
++Commands from ntfy or Telegram, with an optional device name or `all`:
++
++| Command | Effect |
++|---------|--------|
++| `/stop` | Pause forwarding on this phone |
++| `/start` | Resume forwarding on this phone |
++| `/view` | Send this phone's status back to the channel |
++
++Commands are checked when a text is forwarded, when the app opens and after a restart. Nothing runs in the background between messages. The phone announces itself when the app opens and after a restart.
+ 
+ ## Build
+ 
+ Open the extracted folder containing settings.gradle in Android Studio. Use JDK 17, Android SDK Platform 35 and Build Tools 35.0.0. Gradle 8.11.1 is provided through the wrapper. The first Gradle sync requires an internet connection.
+ 
+-On macOS or Linux run `./gradlew :app:assembleDebug`. On Windows run `gradlew.bat :app:assembleDebug`. The APK appears under `app/build/outputs/apk/debug/`. The included APK was assembled using the Android SDK build tools directly and signed with a separate build key. The key is deliberately excluded. Use another application ID for local development if both installations need to coexist.
++On macOS or Linux run `./gradlew :app:assembleRelease`. On Windows run `gradlew.bat :app:assembleRelease`. The APK appears under `app/build/outputs/apk/release/`.
++
++A release build needs `keystore.properties` in the project root with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`. Without that file the release APK is unsigned. Keep your key file and passwords safe: Android needs the same key for every update of the installed app. The key is not in this folder or in the repository. Use another application ID for local development if both installations need to coexist.
+ 
+-Run `./gradlew :app:testDebugUnitTest` or the equivalent Windows wrapper command for Robolectric tests on Android 13 and 15. The runtime app has no third-party code dependencies.
++Run `./gradlew :app:testDebugUnitTest` or the equivalent Windows wrapper command for Robolectric tests on Android 13 and 15. The runtime app has no third-party code dependencies; the web sync uses only `HttpURLConnection` and `org.json` from the platform.
+ 
+ ## Code map
+ 
+diff --git a/PocketSMS/app/build.gradle b/PocketSMS/app/build.gradle
+--- a/PocketSMS/app/build.gradle	2026-12-21 03:29:37.000000000 +0000
++++ b/PocketSMS/app/build.gradle	2026-12-21 05:16:12.746226812 +0000
+@@ -2,6 +2,13 @@
+     id 'com.android.application'
+ }
+ 
++def keystorePropertiesFile = rootProject.file("keystore.properties")
++def hasReleaseKey = keystorePropertiesFile.exists()
++def keystoreProperties = new Properties()
++if (hasReleaseKey) {
++    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
++}
++
+ android {
+     namespace "dev.pocket.messages"
+     compileSdk 35
+@@ -10,8 +17,26 @@
+         applicationId "dev.pocket.messages"
+         minSdk 26
+         targetSdk 35
+-        versionCode 2
+-        versionName "1.1"
++        versionCode 3
++        versionName "1.2"
++    }
++    signingConfigs {
++        release {
++            if (hasReleaseKey) {
++                storeFile rootProject.file(keystoreProperties['storeFile'])
++                storePassword keystoreProperties['storePassword']
++                keyAlias keystoreProperties['keyAlias']
++                keyPassword keystoreProperties['keyPassword']
++            }
++        }
++    }
++    buildTypes {
++        release {
++            minifyEnabled false
++            if (hasReleaseKey) {
++                signingConfig signingConfigs.release
++            }
++        }
+     }
+     compileOptions {
+         sourceCompatibility JavaVersion.VERSION_1_8
