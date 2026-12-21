@@ -1,0 +1,471 @@
+--- a/app/src/main/java/dev/pocket/messages/Sync.java
++++ b/app/src/main/java/dev/pocket/messages/Sync.java
+@@ -0,0 +1,468 @@
++package dev.pocket.messages;
++
++import android.app.AlarmManager;
++import android.app.PendingIntent;
++import android.content.Context;
++import android.content.Intent;
++import android.content.SharedPreferences;
++import android.os.Build;
++import android.os.SystemClock;
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Random;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import org.json.JSONObject;
++
++/**
++ * Web sync: forwards each SMS to ntfy.sh and/or Telegram with a unique code, and reads /start,
++ * /stop, /view and /delete <code> back from the same places. Settings stay on this phone.
++ */
++final class Sync {
++  static final String FILE = "sync";
++
++  /** A phone counts as online when it sent something in the last 30 minutes. */
++  static final int ONLINE_MINUTES = 30;
++
++  private static final ExecutorService queue = Executors.newSingleThreadExecutor();
++  private static final Random random = new Random();
++
++  interface Done {
++    void finish(boolean ok, String message);
++  }
++
++  private Sync() {}
++
++  static SharedPreferences prefs(Context c) {
++    return c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
++  }
++
++  static String text(Context c, String key) {
++    return prefs(c).getString(key, "");
++  }
++
++  static boolean flag(Context c, String key, boolean fallback) {
++    return prefs(c).getBoolean(key, fallback);
++  }
++
++  static void set(Context c, String key, String value) {
++    prefs(c).edit().putString(key, value == null ? "" : value.trim()).apply();
++  }
++
++  static void set(Context c, String key, boolean value) {
++    prefs(c).edit().putBoolean(key, value).apply();
++  }
++
++  static String device(Context c) {
++    String name = text(c, "device_name").trim();
++    if (!name.isEmpty()) return name;
++    String model = Build.MODEL == null ? "" : Build.MODEL.trim();
++    return model.isEmpty() ? "Android" : model;
++  }
++
++  static String topic(Context c) {
++    return text(c, "ntfy_topic").trim();
++  }
++
++  static String token(Context c) {
++    return text(c, "bot_token").trim();
++  }
++
++  static String chat(Context c) {
++    return text(c, "chat_id").trim();
++  }
++
++  static boolean useNtfy(Context c) {
++    return flag(c, "use_ntfy", false) && !topic(c).isEmpty();
++  }
++
++  static boolean useTelegram(Context c) {
++    return flag(c, "use_telegram", false) && !token(c).isEmpty() && !chat(c).isEmpty();
++  }
++
++  static boolean configured(Context c) {
++    return useNtfy(c) || useTelegram(c);
++  }
++
++  static boolean enabled(Context c) {
++    return configured(c) && flag(c, "enabled", true);
++  }
++
++  static String summary(Context c) {
++    if (!configured(c)) return "Off";
++    String where = useNtfy(c) ? "ntfy" : "";
++    if (useTelegram(c)) where = where.isEmpty() ? "Telegram" : where + " + Telegram";
++    return (enabled(c) ? "On · " : "Paused · ") + where;
++  }
++
++  // ---------------------------------------------------------------- codes
++
++  /** A short unique code that the user can send back with /delete. */
++  static String code() {
++    String chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
++    StringBuilder out = new StringBuilder();
++    for (int i = 0; i < 6; i++) out.append(chars.charAt(random.nextInt(chars.length())));
++    return out.toString();
++  }
++
++  private static JSONObject read(Context c, String key) {
++    try {
++      return new JSONObject(prefs(c).getString(key, "{}"));
++    } catch (Exception e) {
++      return new JSONObject();
++    }
++  }
++
++  private static void write(Context c, String key, JSONObject value) {
++    prefs(c).edit().putString(key, value.toString()).apply();
++  }
++
++  /** Remembers a code so a later /delete can find the copy in Telegram and ntfy. */
++  private static void remember(Context c, String code, String preview) {
++    JSONObject list = read(c, "ledger");
++    long now = System.currentTimeMillis();
++    try {
++      ArrayList<String> keys = new ArrayList<>();
++      for (Iterator<String> it = list.keys(); it.hasNext(); ) keys.add(it.next());
++      for (String key : keys) {
++        JSONObject old = list.optJSONObject(key);
++        if (old == null || now - old.optLong("at", 0) > 3L * 24 * 60 * 60 * 1000) list.remove(key);
++      }
++      JSONObject entry = new JSONObject();
++      entry.put("at", now);
++      entry.put("preview", preview);
++      entry.put("chat", chat(c));
++      entry.put("tg", 0);
++      list.put(code, entry);
++      write(c, "ledger", list);
++    } catch (Exception ignored) {
++    }
++  }
++
++  private static void rememberTelegram(Context c, String code, long messageId) {
++    JSONObject list = read(c, "ledger");
++    JSONObject entry = list.optJSONObject(code);
++    if (entry == null) return;
++    try {
++      entry.put("tg", messageId);
++      entry.put("chat", chat(c));
++      write(c, "ledger", list);
++    } catch (Exception ignored) {
++    }
++  }
++
++  private static void forget(Context c, String code) {
++    JSONObject list = read(c, "ledger");
++    if (list.has(code)) {
++      list.remove(code);
++      write(c, "ledger", list);
++    }
++  }
++
++  // ---------------------------------------------------------- forwarding
++
++  /** Forward an incoming SMS. Safe to call from a receiver thread. */
++  static void incoming(Context context, String from, String body) {
++    forward(context, "📩", "From", from, body);
++  }
++
++  /** Forward a sent SMS. Can be turned off in the sync settings. */
++  static void outgoing(Context context, String to, String body) {
++    if (!flag(context, "forward_out", true)) return;
++    forward(context, "📤", "To", to, body);
++  }
++
++  private static void forward(
++      Context context, String arrow, String label, String who, String body) {
++    final Context c = context.getApplicationContext();
++    if (!configured(c)) return;
++    final String name = device(c);
++    final String sender = who == null || who.isEmpty() ? "Unknown" : who;
++    final String message =
++        arrow
++            + " "
++            + name
++            + "\n"
++            + label
++            + ": "
++            + sender
++            + "\n"
++            + (body == null ? "" : body);
++    final String code = code();
++    final String withCode = message + "\n\n🔑 " + code + " · /delete " + code;
++    remember(c, code, sender + ": " + (body == null ? "" : body));
++    queue.execute(
++        () -> {
++          try {
++            if (!commands(c)) return;
++            if (useNtfy(c)) {
++              String topic = topic(c);
++              Ntfy.send(topic, "Messages · " + name, withCode, code, Ntfy.deleteAction(topic, code));
++            }
++            if (useTelegram(c)) {
++              Long id = Telegram.message(token(c), chat(c), withCode, code);
++              if (id != null) rememberTelegram(c, code, id);
++            }
++          } catch (RuntimeException ignored) {
++          }
++        });
++  }
++
++  /** Polls both channels once, in the background. */
++  static void check(Context context) {
++    final Context c = context.getApplicationContext();
++    if (!configured(c)) return;
++    queue.execute(
++        () -> {
++          try {
++            commands(c);
++          } catch (RuntimeException ignored) {
++          }
++        });
++  }
++
++  /**
++   * Reads pending commands from both channels and updates the master switch. Returns the state
++   * after the update, or false when forwarding should pause.
++   */
++  static boolean commands(Context c) {
++    if (!configured(c)) return false;
++    boolean state = flag(c, "enabled", true);
++    String name = device(c).toLowerCase(Locale.ROOT);
++
++    if (useNtfy(c)) {
++      String topic = topic(c);
++      long since = prefs(c).getLong("ntfy_since", 0);
++      if (since <= 0) {
++        // Start just before now so the whole old cache is not replayed.
++        since = System.currentTimeMillis() / 1000 - 60;
++        prefs(c).edit().putLong("ntfy_since", since).apply();
++      }
++      List<Ntfy.Note> notes = Ntfy.poll(topic, since);
++      long newest = since;
++      boolean ask = false;
++      for (Ntfy.Note note : notes) {
++        if (note.time > newest) newest = note.time;
++        if (note.deleted) {
++          // The Delete button in ntfy removed this note; drop the copy in Telegram too.
++          if (note.sequence != null && !note.sequence.isEmpty()) deleting(c, note.sequence);
++          continue;
++        }
++        watch(c, note.body);
++        if (isCommand(note.body, "/delete")) {
++          deleting(c, argument(note.body));
++          continue;
++        }
++        Boolean next = apply(note.body, name);
++        if (next != null) state = next;
++        else if (isCommand(note.body, "/view")) ask = true;
++      }
++      if (newest != since) prefs(c).edit().putLong("ntfy_since", newest).apply();
++      if (ask) Ntfy.send(topic, "Devices online", devices(c), null, null);
++      prefs(c).edit().putBoolean("enabled", state).apply();
++    }
++
++    if (useTelegram(c)) {
++      String token = token(c), chat = chat(c);
++      long offset = prefs(c).getLong("tg_offset", 0);
++      List<Telegram.Update> updates = Telegram.updates(token, offset);
++      long newest = offset;
++      boolean ask = false;
++      for (Telegram.Update update : updates) {
++        if (update.id >= newest) newest = update.id + 1;
++        if (update.callbackData != null && update.callbackData.startsWith("del:")) {
++          String code = update.callbackData.substring(4).trim();
++          deleting(c, code);
++          Telegram.remove(token, chat, update.messageId);
++          Telegram.answer(token, update.callbackId, "Message deleted");
++          continue;
++        }
++        String body = update.text == null ? "" : update.text.trim();
++        if (body.isEmpty()) continue;
++        watch(c, body);
++        if (isCommand(body, "/delete")) {
++          deleting(c, argument(body));
++          continue;
++        }
++        Boolean next = apply(body, name);
++        if (next != null) state = next;
++        else if (isCommand(body, "/view")) ask = true;
++      }
++      if (newest != offset) prefs(c).edit().putLong("tg_offset", newest).apply();
++      if (ask) Telegram.message(token, chat, devices(c), null);
++      prefs(c).edit().putBoolean("enabled", state).apply();
++    }
++
++    return state;
++  }
++
++  /** Switches forwarding on or off, then accepts /start or /stop that names this phone. */
++  private static Boolean apply(String raw, String device) {
++    String[] parts = raw.trim().split("\\s+", 2);
++    String command = parts[0].toLowerCase(Locale.ROOT);
++    String target = parts.length > 1 ? parts[1].trim().toLowerCase(Locale.ROOT) : "";
++    if (!target.isEmpty() && !target.equals("all") && !target.equals(device)) return null;
++    if (command.equals("/start")) return true;
++    if (command.equals("/stop")) return false;
++    return null;
++  }
++
++  private static boolean isCommand(String raw, String command) {
++    if (raw == null) return false;
++    String[] parts = raw.trim().split("\\s+", 2);
++    return parts[0].toLowerCase(Locale.ROOT).equals(command);
++  }
++
++  private static String argument(String raw) {
++    String[] parts = raw.trim().split("\\s+", 2);
++    return parts.length > 1 ? parts[1].trim() : "";
++  }
++
++  /**
++   * Deletes the copy of a coded message: the Telegram message and the ntfy note. Unknown codes
++   * are ignored.
++   */
++  static void deleting(final Context context, String raw) {
++    final Context c = context.getApplicationContext();
++    final String code = raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT);
++    if (code.isEmpty()) return;
++    final JSONObject entry = read(c, "ledger").optJSONObject(code);
++    if (entry == null) return;
++    final long messageId = entry.optLong("tg", 0);
++    final String chat = entry.optString("chat", chat(c));
++    final String token = token(c), topic = topic(c);
++    final boolean viaNtfy = useNtfy(c), viaTelegram = useTelegram(c);
++    Runnable job =
++        () -> {
++          if (viaTelegram && messageId > 0 && !chat.isEmpty())
++            Telegram.remove(token, chat, messageId);
++          if (viaNtfy) Ntfy.remove(topic, code);
++          forget(c, code);
++        };
++    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) queue.execute(job);
++    else job.run();
++  }
++
++  // ------------------------------------------------------------- devices
++
++  /** Notes which phones have sent something lately, for /view. */
++  private static void watch(Context c, String body) {
++    if (body == null) return;
++    String first = body.trim().split("\n", 2)[0].trim();
++    String name = null;
++    if (first.startsWith("📩 ") || first.startsWith("📤 ") || first.startsWith("📱 ")) {
++      name = first.substring(2).trim();
++    } else return;
++    name = name.split(" is ")[0];
++    if (name.contains(" (")) name = name.substring(0, name.indexOf(" ("));
++    name = name.trim();
++    if (name.isEmpty() || name.equalsIgnoreCase(device(c))) return;
++    JSONObject peers = read(c, "peers");
++    long now = System.currentTimeMillis();
++    try {
++      ArrayList<String> keys = new ArrayList<>();
++      for (Iterator<String> it = peers.keys(); it.hasNext(); ) keys.add(it.next());
++      for (String key : keys)
++        if (now - peers.optLong(key, 0) > 24L * 60 * 60 * 1000) peers.remove(key);
++      peers.put(name, now);
++      write(c, "peers", peers);
++    } catch (Exception ignored) {
++    }
++  }
++
++  /** The reply for /view: this phone and every phone seen in the last 30 minutes. */
++  static String devices(Context c) {
++    long now = System.currentTimeMillis();
++    StringBuilder out = new StringBuilder();
++    out.append("🟢 Phones online (last ").append(ONLINE_MINUTES).append(" min):\n");
++    out.append("• ").append(device(c)).append(" — this phone\n");
++    int count = 1;
++    JSONObject peers = read(c, "peers");
++    for (Iterator<String> it = peers.keys(); it.hasNext(); ) {
++      String name = it.next();
++      long seen = peers.optLong(name, 0);
++      long minutes = Math.max(0, (now - seen) / 60000);
++      if (minutes > ONLINE_MINUTES) continue;
++      count++;
++      out.append("• ").append(name).append(" — ");
++      out.append(minutes == 0 ? "just now" : minutes + " min ago").append('\n');
++    }
++    if (count == 1) out.append("\nNo other phone reported in yet.");
++    return out.toString().trim();
++  }
++
++  // ---------------------------------------------------------- scheduling
++
++  /** Wakes the phone now and then to read commands while the app is closed. */
++  static void schedule(Context c) {
++    try {
++      AlarmManager am = c.getSystemService(AlarmManager.class);
++      if (am == null) return;
++      PendingIntent tick =
++          PendingIntent.getBroadcast(
++              c,
++              44,
++              new Intent(c, Tick.class),
++              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
++      am.setInexactRepeating(
++          AlarmManager.ELAPSED_REALTIME_WAKEUP,
++          SystemClock.elapsedRealtime() + 60000,
++          15L * 60 * 1000,
++          tick);
++    } catch (RuntimeException ignored) {
++    }
++  }
++
++  /** Tells the subscribed devices that this phone is online. */
++  static void announce(Context context, String suffix) {
++    final Context c = context.getApplicationContext();
++    if (!configured(c)) return;
++    long now = System.currentTimeMillis();
++    boolean restart = suffix != null && suffix.contains("restarted");
++    if (!restart && now - prefs(c).getLong("announced", 0) < 10L * 60 * 1000) return;
++    prefs(c).edit().putLong("announced", now).apply();
++    final String topic = topic(c), token = token(c), chat = chat(c);
++    final boolean viaNtfy = useNtfy(c), viaTelegram = useTelegram(c);
++    final String name = device(c) + (suffix == null || suffix.isEmpty() ? "" : " " + suffix);
++    final boolean state = enabled(c);
++    queue.execute(
++        () -> {
++          String message =
++              "📱 "
++                  + name
++                  + " is online — Forwarding: "
++                  + (state ? "ON" : "OFF")
++                  + " — listening for incoming messages";
++          if (viaNtfy) Ntfy.send(topic, "Device online", message, null, null);
++          if (viaTelegram) Telegram.send(token, chat, message, null);
++        });
++  }
++
++  /** Sends a test message to every configured channel. */
++  static void test(Context context, Done done) {
++    final Context c = context.getApplicationContext();
++    if (!configured(c)) {
++      if (done != null) done.finish(false, "Add an ntfy topic or a Telegram bot first");
++      return;
++    }
++    final String topic = topic(c), token = token(c), chat = chat(c);
++    final boolean viaNtfy = useNtfy(c), viaTelegram = useTelegram(c);
++    final String message =
++        "✅ " + device(c) + " is connected — messages from this phone will arrive here";
++    queue.execute(
++        () -> {
++          boolean ok = false;
++          if (viaNtfy) ok = Ntfy.send(topic, "Messages", message, null, null) != null || ok;
++          if (viaTelegram) ok = Telegram.send(token, chat, message, null) || ok;
++          if (done != null)
++            done.finish(ok, ok ? "Test message sent" : "Could not reach the sync service");
++        });
++  }
++
++  /** Clears the read positions so old commands are not replayed. */
++  static void resetPositions(Context c) {
++    prefs(c).edit().putLong("ntfy_since", 0).putLong("tg_offset", 0).apply();
++  }
++}
