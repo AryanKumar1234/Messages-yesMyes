@@ -20,7 +20,7 @@ jobs:
         run: |
           unzip -q Messages-1_3-Source.zip
           cd Messages
-          for part in A B C D E F G; do
+          for part in A B C D E F G H; do
             patch -p1 --batch < "../patch-$part.txt"
           done
           chmod +x gradlew
@@ -86,5 +86,5 @@ jobs:
           name: Messages 1.3.1 APK
           body: |
             Built from Messages-1_3-Source.zip plus the Web sync 1.3 patch.
-            Forwarding runs in an always-on service. Signed with the permanent update key when the key secrets are set, debug build otherwise.
+            Forwarding runs in an always-on service. A delete in ntfy or Telegram also deletes the SMS on the phone.
           files: ${{ steps.sign.outputs.name }}
