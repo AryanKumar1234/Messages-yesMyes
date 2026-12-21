@@ -6,14 +6,17 @@ Pocket Messages is a small Android SMS app. Version 1.2 adds **Web sync**: each 
 
 - `PocketMessages-1.1-Source.zip` — the original 1.1 source, unchanged.
 - `yesMyes-build-9.zip` — the original yesMyes source (ntfy forwarding), unchanged.
-- `websync-1.2-part1-config.patch`, `part2-app.patch`, `part3-clients.patch` — the complete 1.2 change set: build config, release signing, manifest permissions, boot receiver, new `Sync.java`, `Ntfy.java`, `Telegram.java`, the SMS hooks in `Radio.java`, the Web sync screens in `SmsActivity.java`, and the updated README.
+- Four patch files with the complete 1.2 change set:
+  - `websync-1.2-part1-config.patch` — build config, release signing, version 1.2, README text.
+  - `websync-1.2-part2-manifest.patch` — internet, network state and boot permissions, and the boot receiver entry.
+  - `websync-1.2-part2-app.patch` — new `BootReceiver.java`, `Ntfy.java`, the SMS hooks in `Radio.java`, and the Web sync screens in `SmsActivity.java`.
+  - `websync-1.2-part3-clients.patch` — new `Sync.java` and `Telegram.java`.
 
 ## Make the 1.2 source
 
 ```
 unzip PocketMessages-1.1-Source.zip
-cd .
-cat websync-1.2-part1-config.patch websync-1.2-part2-app.patch websync-1.2-part3-clients.patch | patch -p1
+cat websync-1.2-part*.patch | patch -p1
 ```
 
 Then open the `PocketSMS` folder in Android Studio (JDK 17, Android SDK 35, Build Tools 35.0.0) and run `./gradlew :app:assembleRelease`.
