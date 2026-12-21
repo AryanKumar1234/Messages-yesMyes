@@ -58,10 +58,12 @@ jobs:
               "$KEYSTORE_PASSWORD" "${KEY_ALIAS:-pocketmessages}" "${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" \
               > Messages/keystore.properties
             echo "task=assembleRelease" >> "$GITHUB_OUTPUT"
-            echo "name=Messages-1.3.1.apk" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "name=Messages-1.3.1-release.apk" >> "$GITHUB_OUTPUT"
             echo "folder=release/app-release.apk" >> "$GITHUB_OUTPUT"
           else
             echo "task=assembleDebug" >> "$GITHUB_OUTPUT"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "name=Messages-1.3.1-debug.apk" >> "$GITHUB_OUTPUT"
             echo "folder=debug/app-debug.apk" >> "$GITHUB_OUTPUT"
           fi
@@ -79,12 +81,10 @@ jobs:
           name: ${{ steps.sign.outputs.name }}
           path: ${{ steps.sign.outputs.name }}
 
-      - name: Put the APK on the Releases page
+      - name: Replace the APK on the release page
+        if: steps.sign.outputs.signed == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: apk-latest
-          name: Messages 1.3.1 APK
-          body: |
-            Built from Messages-1_3-Source.zip plus the Web sync 1.3 patch.
-            Forwarding runs in an always-on service. A delete in ntfy or Telegram also deletes the SMS on the phone.
+          tag_name: v1.3.1
+          name: Messages 1.3.1 · Web sync
           files: ${{ steps.sign.outputs.name }}
