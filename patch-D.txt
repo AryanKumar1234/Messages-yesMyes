@@ -1,0 +1,151 @@
+--- a/app/src/main/java/dev/pocket/messages/Ntfy.java
++++ b/app/src/main/java/dev/pocket/messages/Ntfy.java
+@@ -0,0 +1,148 @@
++package dev.pocket.messages;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.net.URLEncoder;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import org.json.JSONObject;
++
++/** Minimal ntfy.sh client. Blocking calls, used off the main thread only. */
++final class Ntfy {
++  interface Done {
++    void finish(boolean ok, String message);
++  }
++
++  static final class Note {
++    final long time;
++    final String id, body, sequence;
++    final boolean deleted;
++
++    Note(long time, String id, String body, String sequence, boolean deleted) {
++      this.time = time;
++      this.id = id;
++      this.body = body;
++      this.sequence = sequence;
++      this.deleted = deleted;
++    }
++  }
++
++  static String address(String topic) {
++    try {
++      return "https://ntfy.sh/" + URLEncoder.encode(topic, "UTF-8").replace("+", "%20");
++    } catch (Exception e) {
++      return "https://ntfy.sh/" + topic;
++    }
++  }
++
++  /**
++   * The action header for the Delete button. Tapping it sends DELETE to the topic with this
++   * message's sequence ID, which removes the notification from ntfy and tells the phone to drop
++   * the copy on the other channel.
++   */
++  static String deleteAction(String topic, String code) {
++    return "http, 🗑 Delete, " + address(topic) + "/" + code + ", method=DELETE, clear=true";
++  }
++
++  /** Publishes a note. Returns the ntfy message ID, or null when the send failed. */
++  static String send(String topic, String title, String text, String sequence, String actions) {
++    HttpURLConnection conn = null;
++    try {
++      conn = (HttpURLConnection) new URL(address(topic)).openConnection();
++      conn.setRequestMethod("POST");
++      conn.setDoOutput(true);
++      conn.setConnectTimeout(15000);
++      conn.setReadTimeout(15000);
++      conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
++      if (title != null && !title.isEmpty()) conn.setRequestProperty("X-Title", title);
++      if (sequence != null && !sequence.isEmpty())
++        conn.setRequestProperty("X-Sequence-ID", sequence);
++      if (actions != null && !actions.isEmpty()) conn.setRequestProperty("Actions", actions);
++      try (OutputStream out = conn.getOutputStream()) {
++        out.write(text.getBytes(StandardCharsets.UTF_8));
++      }
++      int code = conn.getResponseCode();
++      if (code < 200 || code > 299) return null;
++      try (BufferedReader reader =
++          new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
++        String line = reader.readLine();
++        if (line == null) return "";
++        return new JSONObject(line).optString("id", "");
++      } catch (Exception e) {
++        return "";
++      }
++    } catch (Exception e) {
++      return null;
++    } finally {
++      if (conn != null) conn.disconnect();
++    }
++  }
++
++  /** Deletes a note from the topic by its sequence ID. */
++  static boolean remove(String topic, String sequence) {
++    if (sequence == null || sequence.isEmpty()) return false;
++    HttpURLConnection conn = null;
++    try {
++      conn = (HttpURLConnection) new URL(address(topic) + "/" + sequence).openConnection();
++      conn.setRequestMethod("DELETE");
++      conn.setConnectTimeout(10000);
++      conn.setReadTimeout(10000);
++      int code = conn.getResponseCode();
++      return code >= 200 && code < 300;
++    } catch (Exception e) {
++      return false;
++    } finally {
++      if (conn != null) conn.disconnect();
++    }
++  }
++
++  /** Reads new topic messages without subscribing. Returns an empty list on any failure. */
++  static List<Note> poll(String topic, long since) {
++    List<Note> notes = new ArrayList<>();
++    HttpURLConnection conn = null;
++    try {
++      String query = since <= 0 ? "all" : Long.toString(since);
++      conn =
++          (HttpURLConnection) new URL(address(topic) + "/json?poll=1&since=" + query).openConnection();
++      conn.setRequestMethod("GET");
++      conn.setConnectTimeout(10000);
++      conn.setReadTimeout(10000);
++      if (conn.getResponseCode() < 200 || conn.getResponseCode() > 299) return notes;
++      try (BufferedReader reader =
++          new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
++        String line;
++        while ((line = reader.readLine()) != null) {
++          if (line.trim().isEmpty()) continue;
++          try {
++            JSONObject o = new JSONObject(line);
++            String event = o.optString("event");
++            if ("message_delete".equals(event)) {
++              notes.add(new Note(o.optLong("time", since), "", "", o.optString("sequence_id"), true));
++              continue;
++            }
++            if (!"message".equals(event)) continue;
++            String body = o.optString("message", "").trim();
++            if (body.isEmpty()) continue;
++            notes.add(
++                new Note(
++                    o.optLong("time", since),
++                    o.optString("id"),
++                    body,
++                    o.optString("sequence_id"),
++                    false));
++          } catch (Exception ignored) {
++          }
++        }
++      }
++      return notes;
++    } catch (Exception e) {
++      return notes;
++    } finally {
++      if (conn != null) conn.disconnect();
++    }
++  }
++}
