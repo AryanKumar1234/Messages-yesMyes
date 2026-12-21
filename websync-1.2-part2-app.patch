@@ -1,23 +1,301 @@
-diff --git a/PocketSMS/app/src/main/AndroidManifest.xml b/PocketSMS/app/src/main/AndroidManifest.xml
---- a/PocketSMS/app/src/main/AndroidManifest.xml	2026-12-21 03:29:37.000000000 +0000
-+++ b/PocketSMS/app/src/main/AndroidManifest.xml	2026-12-21 05:16:12.735368662 +0000
-@@ -6,6 +6,9 @@
-     <uses-permission android:name="android.permission.RECEIVE_MMS"/>
-     <uses-permission android:name="android.permission.RECEIVE_WAP_PUSH"/>
-     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-+    <uses-permission android:name="android.permission.INTERNET"/>
-+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-     <application
-         android:theme="@style/AppTheme"
-         android:label="@string/app_name"
-@@ -24,6 +27,9 @@
-             </intent-filter>
-         </receiver>
-         <receiver android:name=".Radio$Sent" android:exported="false"/>
-+        <receiver android:name=".BootReceiver" android:exported="false">
-+            <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
-+        </receiver>
-         <service android:name=".Radio$Reply" android:permission="android.permission.SEND_RESPOND_VIA_MESSAGE" android:exported="true">
-             <intent-filter>
-                 <action android:name="android.intent.action.RESPOND_VIA_MESSAGE"/>
+diff --git a/PocketSMS/app/src/main/java/dev/pocket/messages/BootReceiver.java b/PocketSMS/app/src/main/java/dev/pocket/messages/BootReceiver.java
+--- a/PocketSMS/app/src/main/java/dev/pocket/messages/BootReceiver.java	1970-01-01 00:00:00.000000000 +0000
++++ b/PocketSMS/app/src/main/java/dev/pocket/messages/BootReceiver.java	2026-12-21 05:16:12.734264709 +0000
+@@ -0,0 +1,14 @@
++package dev.pocket.messages;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++
++/** Tells the web sync that this phone is online again after a restart. */
++public final class BootReceiver extends BroadcastReceiver {
++  public void onReceive(Context context, Intent intent) {
++    if (intent == null || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
++    if (!Sync.configured(context)) return;
++    Sync.announce(context, "(restarted)");
++  }
++}
+diff --git a/PocketSMS/app/src/main/java/dev/pocket/messages/Ntfy.java b/PocketSMS/app/src/main/java/dev/pocket/messages/Ntfy.java
+--- a/PocketSMS/app/src/main/java/dev/pocket/messages/Ntfy.java	1970-01-01 00:00:00.000000000 +0000
++++ b/PocketSMS/app/src/main/java/dev/pocket/messages/Ntfy.java	2026-12-21 05:16:12.733686653 +0000
+@@ -0,0 +1,95 @@
++package dev.pocket.messages;
++
++import java.io.BufferedReader;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.net.URLEncoder;
++import java.util.ArrayList;
++import java.util.List;
++import org.json.JSONObject;
++
++/** Minimal ntfy.sh client. Blocking calls, used off the main thread only. */
++final class Ntfy {
++  interface Done {
++    void finish(boolean ok, String message);
++  }
++
++  static final class Note {
++    final long time;
++    final String body;
++
++    Note(long time, String body) {
++      this.time = time;
++      this.body = body;
++    }
++  }
++
++  static String address(String topic) {
++    try {
++      return "https://ntfy.sh/" + URLEncoder.encode(topic, "UTF-8").replace("+", "%20");
++    } catch (Exception e) {
++      return "https://ntfy.sh/" + topic;
++    }
++  }
++
++  static boolean send(String topic, String title, String text, Done done) {
++    HttpURLConnection conn = null;
++    try {
++      conn = (HttpURLConnection) new URL(address(topic)).openConnection();
++      conn.setRequestMethod("POST");
++      conn.setDoOutput(true);
++      conn.setConnectTimeout(15000);
++      conn.setReadTimeout(15000);
++      conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
++      if (title != null && !title.isEmpty()) conn.setRequestProperty("X-Title", title);
++      try (OutputStream out = conn.getOutputStream()) {
++        out.write(text.getBytes("UTF-8"));
++      }
++      int code = conn.getResponseCode();
++      boolean ok = code >= 200 && code < 300;
++      if (done != null) done.finish(ok, ok ? "Sent" : "HTTP " + code);
++      return ok;
++    } catch (Exception e) {
++      if (done != null) done.finish(false, e.getMessage() == null ? "Network error" : e.getMessage());
++      return false;
++    } finally {
++      if (conn != null) conn.disconnect();
++    }
++  }
++
++  /** Reads new topic messages without subscribing. Returns an empty list on any failure. */
++  static List<Note> poll(String topic, long since) {
++    List<Note> notes = new ArrayList<>();
++    HttpURLConnection conn = null;
++    try {
++      String query = since <= 0 ? "all" : Long.toString(since);
++      conn = (HttpURLConnection) new URL(address(topic) + "/json?poll=1&since=" + query).openConnection();
++      conn.setRequestMethod("GET");
++      conn.setConnectTimeout(10000);
++      conn.setReadTimeout(10000);
++      if (conn.getResponseCode() < 200 || conn.getResponseCode() > 299) return notes;
++      try (BufferedReader reader =
++          new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
++        String line;
++        while ((line = reader.readLine()) != null) {
++          if (line.trim().isEmpty()) continue;
++          try {
++            JSONObject o = new JSONObject(line);
++            if (!"message".equals(o.optString("event"))) continue;
++            String body = o.optString("message", "").trim();
++            if (body.isEmpty()) continue;
++            notes.add(new Note(o.optLong("time", since), body));
++          } catch (Exception ignored) {
++          }
++        }
++      }
++      return notes;
++    } catch (Exception e) {
++      return notes;
++    } finally {
++      if (conn != null) conn.disconnect();
++    }
++  }
++}
+diff --git a/PocketSMS/app/src/main/java/dev/pocket/messages/Radio.java b/PocketSMS/app/src/main/java/dev/pocket/messages/Radio.java
+--- a/PocketSMS/app/src/main/java/dev/pocket/messages/Radio.java	2026-12-21 03:32:27.000000000 +0000
++++ b/PocketSMS/app/src/main/java/dev/pocket/messages/Radio.java	2026-12-21 05:16:12.734678246 +0000
+@@ -53,8 +53,9 @@
+                   StringBuilder body = new StringBuilder();
+                   for (SmsMessage p : parts)
+                     if (p != null && p.getMessageBody() != null) body.append(p.getMessageBody());
++                  String from = parts[0].getOriginatingAddress();
+                   ContentValues v = new ContentValues();
+-                  v.put("address", parts[0].getOriginatingAddress());
++                  v.put("address", from);
+                   v.put("date", System.currentTimeMillis());
+                   v.put("date_sent", parts[0].getTimestampMillis());
+                   v.put("body", body.toString());
+@@ -65,6 +66,7 @@
+                   if (c.getContentResolver().insert(Telephony.Sms.Inbox.CONTENT_URI, v) == null)
+                     throw new IllegalStateException();
+                   alert(c, "New SMS", "Open Pocket Messages to read it.");
++                  if (Sync.configured(c)) Sync.incoming(c, from, body.toString());
+                 } catch (RuntimeException e) {
+                   alert(c, "SMS storage error", "Check SMS access and available storage.");
+                 } finally {
+@@ -123,6 +125,7 @@
+       }
+       if (parts.size() == 1) sms.sendTextMessage(to, null, text, sent.get(0), null);
+       else sms.sendMultipartTextMessage(to, null, parts, sent, null);
++      if (Sync.configured(c)) Sync.outgoing(c, to, text);
+       return true;
+     } catch (RuntimeException e) {
+       if (row != null) status(c, row, 5);
+diff --git a/PocketSMS/app/src/main/java/dev/pocket/messages/SmsActivity.java b/PocketSMS/app/src/main/java/dev/pocket/messages/SmsActivity.java
+--- a/PocketSMS/app/src/main/java/dev/pocket/messages/SmsActivity.java	2026-12-21 03:31:21.000000000 +0000
++++ b/PocketSMS/app/src/main/java/dev/pocket/messages/SmsActivity.java	2026-12-21 05:16:12.733395208 +0000
+@@ -89,6 +89,7 @@
+   protected void onResume() {
+     super.onResume();
+     active = true;
++    if (Sync.configured(this)) Sync.announce(this, "(opened)");
+     if (!ready()) {
+       welcome();
+       return;
+@@ -179,7 +180,7 @@
+     add(
+         body,
+         center(
+-            "Messages stay on your phone. No account or internet permission required.",
++            "Messages stay on your phone unless you turn on Web sync.",
+             14,
+             dim,
+             normal),
+@@ -294,10 +295,131 @@
+           }
+         });
+     item(NOTIFICATIONS, "Permissions & notifications", this::appSettings);
++    item(LINK, "Web sync · " + Sync.summary(this), this::syncSheet);
+     item(CHAT, "Local chats only", () -> startActivity(new Intent(this, MainActivity.class)));
+     reveal();
+   }
+ 
++  void syncSheet() {
++    sheet("Web sync");
++    paragraph(
++        "Send each SMS to ntfy.sh or Telegram, and read it from another device. Send /stop,"
++            + " /start or /view back to control this phone. Settings stay on this phone.");
++    String where = Sync.summary(this);
++    item(
++        SETTINGS,
++        "Forwarding · " + where,
++        () -> {
++          boolean on = !Sync.flag(this, "enabled", true);
++          Sync.set(this, "enabled", on);
++          note(on ? "Forwarding on" : "Forwarding paused");
++          syncSheet();
++        });
++    item(
++        LINK,
++        "ntfy · " + (Sync.topic(this).isEmpty() ? "Not set" : Sync.topic(this)),
++        () -> {
++          sheet("ntfy.sh");
++          paragraph("Pick a long private topic name and subscribe to the same name on ntfy.sh.");
++          item(
++              EDIT,
++              Sync.topic(this).isEmpty() ? "Add topic" : "Change topic",
++              () ->
++                  prompt(
++                      "ntfy topic",
++                      "Private topic name",
++                      Sync.topic(this),
++                      "Save",
++                      s -> {
++                        Sync.set(this, "ntfy_topic", s.replaceAll("\\s+", "-"));
++                        Sync.set(this, "use_ntfy", true);
++                        Sync.resetPositions(this);
++                        syncSheet();
++                      }));
++          if (Sync.flag(this, "use_ntfy", false))
++            item(
++                DELETE,
++                "Turn off ntfy",
++                () -> {
++                  Sync.set(this, "use_ntfy", false);
++                  syncSheet();
++                });
++          reveal();
++        });
++    String bot = Sync.useTelegram(this) ? "On" : Sync.token(this).isEmpty() ? "Not set" : "Ready";
++    item(SEND, "Telegram · " + bot, this::telegramSheet);
++    item(
++        PERSON,
++        "Device name · " + Sync.device(this),
++        () ->
++            prompt(
++                "Device name",
++                "Name this phone",
++                Sync.device(this),
++                "Save",
++                s -> {
++                  Sync.set(this, "device_name", s);
++                  syncSheet();
++                }));
++    item(
++        CHAT,
++        "Also send my replies · " + (Sync.flag(this, "forward_out", true) ? "On" : "Off"),
++        () -> {
++          Sync.set(this, "forward_out", !Sync.flag(this, "forward_out", true));
++          syncSheet();
++        });
++    item(
++        SEND,
++        "Send test message",
++        () ->
++            Sync.test(
++                this, (ok, message) -> runOnUiThread(() -> note(message))));
++    gap(panel, 8);
++    paragraph("Commands: /stop, /start, /view, or /view <device name>.");
++    reveal();
++  }
++
++  void telegramSheet() {
++    sheet("Telegram");
++    paragraph("Message @BotFather on Telegram to make a bot, then get your chat ID from @userinfobot.");
++    item(
++        EDIT,
++        Sync.token(this).isEmpty() ? "Add bot token" : "Change bot token",
++        () ->
++            prompt(
++                "Bot token",
++                "123456:ABC…",
++                Sync.token(this),
++                "Save",
++                s -> {
++                  Sync.set(this, "bot_token", s);
++                  telegramSheet();
++                }));
++    item(
++        EDIT,
++        Sync.chat(this).isEmpty() ? "Add chat ID" : "Chat ID · " + Sync.chat(this),
++        () ->
++            prompt(
++                "Chat ID",
++                "Your numeric chat ID",
++                Sync.chat(this),
++                "Save",
++                s -> {
++                  Sync.set(this, "chat_id", s);
++                  telegramSheet();
++                }));
++    if (!Sync.token(this).isEmpty() && !Sync.chat(this).isEmpty())
++      item(
++          SETTINGS,
++          "Telegram forwarding · " + (Sync.flag(this, "use_telegram", false) ? "On" : "Off"),
++          () -> {
++            Sync.set(this, "use_telegram", !Sync.flag(this, "use_telegram", false));
++            Sync.resetPositions(this);
++            telegramSheet();
++          });
++    reveal();
++  }
++
+   void screen() {
+     if (!ready()) {
+       welcome();
+       return;
+     }
