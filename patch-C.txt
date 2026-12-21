@@ -1,0 +1,127 @@
+--- a/app/src/main/java/dev/pocket/messages/SyncService.java
++++ b/app/src/main/java/dev/pocket/messages/SyncService.java
+@@ -0,0 +1,124 @@
++package dev.pocket.messages;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.app.Service;
++import android.content.Context;
++import android.content.Intent;
++import android.os.Build;
++import android.os.IBinder;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/**
++ * Keeps Web sync listening all the time, even when the app is closed. The service shows a small
++ * always-on notification and reads /start, /stop, /view and /delete every 45 seconds.
++ */
++public final class SyncService extends Service {
++  static final String ACTION_START = "dev.pocket.messages.SYNC_START";
++  static final String ACTION_RELOAD = "dev.pocket.messages.SYNC_RELOAD";
++  static final String CHANNEL = "sync";
++  static final int ID = 41;
++  private static final long PAUSE = 45000;
++
++  private final AtomicBoolean running = new AtomicBoolean(false);
++  private Thread worker;
++
++  /** Starts the service when sync is set up. Safe to call from any thread and many times. */
++  static void start(Context c) {
++    if (!Sync.configured(c)) return;
++    try {
++      Intent i = new Intent(c, SyncService.class).setAction(ACTION_START);
++      if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
++      else c.startService(i);
++    } catch (RuntimeException ignored) {
++      // Android can refuse a background start; the alarm restarts the service later.
++      Sync.schedule(c);
++    }
++  }
++
++  static void stop(Context c) {
++    try {
++      c.stopService(new Intent(c, SyncService.class));
++    } catch (RuntimeException ignored) {
++    }
++  }
++
++  @Override
++  public void onCreate() {
++    super.onCreate();
++    running.set(true);
++    foreground();
++    worker = new Thread(this::loop, "web-sync");
++    worker.start();
++  }
++
++  @Override
++  public int onStartCommand(Intent intent, int flags, int startId) {
++    if (!Sync.configured(this)) {
++      stopSelf();
++      return START_NOT_STICKY;
++    }
++    foreground();
++    return START_STICKY;
++  }
++
++  @Override
++  public IBinder onBind(Intent intent) {
++    return null;
++  }
++
++  @Override
++  public void onDestroy() {
++    running.set(false);
++    if (worker != null) worker.interrupt();
++    super.onDestroy();
++    Sync.schedule(this);
++  }
++
++  /** Reads the pending commands, then waits. Runs off the main thread. */
++  private void loop() {
++    while (running.get()) {
++      try {
++        Sync.commands(this);
++      } catch (RuntimeException ignored) {
++      }
++      try {
++        Thread.sleep(PAUSE);
++      } catch (InterruptedException e) {
++        return;
++      }
++    }
++  }
++
++  private void foreground() {
++    try {
++      NotificationManager nm = getSystemService(NotificationManager.class);
++      if (nm == null) return;
++      if (nm.getNotificationChannel(CHANNEL) == null) {
++        NotificationChannel ch =
++            new NotificationChannel(CHANNEL, "Web sync", NotificationManager.IMPORTANCE_LOW);
++        ch.setDescription("Keeps message forwarding on");
++        ch.setShowBadge(false);
++        nm.createNotificationChannel(ch);
++      }
++      Intent open = new Intent(this, SmsActivity.class);
++      PendingIntent tap =
++          PendingIntent.getActivity(
++              this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
++      String state = Sync.summary(this);
++      Notification n =
++          new Notification.Builder(this, CHANNEL)
++              .setSmallIcon(R.drawable.ic_stat_message)
++              .setContentTitle("Web sync is on")
++              .setContentText(state + " · /stop to pause · /view to list phones")
++              .setOngoing(true)
++              .setShowWhen(false)
++              .setContentIntent(tap)
++              .build();
++      startForeground(ID, n);
++    } catch (RuntimeException ignored) {
++    }
++  }
++}
